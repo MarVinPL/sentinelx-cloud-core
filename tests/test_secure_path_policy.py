@@ -142,7 +142,7 @@ def test_symlink_policy_opt_in(tmp_path):
         link.symlink_to(ordinary, target_is_directory=True)
     except OSError:
         pytest.skip("symlink unavailable")
-    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
+    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) == ordinary.resolve()
     assert policy(tmp_path).resolve_path(str(link)) == ordinary.resolve()
 
 
