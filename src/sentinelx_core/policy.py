@@ -8,6 +8,7 @@ anything site-specific.
 from __future__ import annotations
 
 import logging
+from fnmatch import fnmatchcase
 import os
 import re
 import tempfile
@@ -499,6 +500,9 @@ class Policy:
     # is mapped automatically to read-only entries (access: r). Existing
     # agents keep working with zero changes and zero new permissions.
     file_ops_paths: tuple[FileOpsPath, ...] = ()
+    file_ops_deny_hidden: bool = False
+    file_ops_denied_paths: tuple[str, ...] = ()
+    file_ops_denied_patterns: tuple[str, ...] = ()
 
     # Maximum number of bytes to read per `read` op. Files larger than
     # this are returned truncated with truncated=True so the caller knows
@@ -615,7 +619,35 @@ class Policy:
         agent_block = data.get("agent", {}) or {}
         exec_block = data.get("exec", {}) or {}
         security_block = data.get("security", {}) or {}
-        file_ops_block = data.get("file_ops", {}) or {}
+        file_ops_block = data.get("file_ops", {})
+        if not isinstance(file_ops_block, dict):
+            raise ValueError("file_ops must be a mapping")
+        known_file_ops = {
+            "paths", "allowed_read_paths", "max_read_bytes",
+            "max_list_entries", "max_search_results", "deny_hidden",
+            "denied_paths", "denied_patterns",
+        }
+        if set(file_ops_block) - known_file_ops:
+            raise ValueError("unknown file_ops configuration key")
+        deny_hidden = file_ops_block.get("deny_hidden", False)
+        if type(deny_hidden) is not bool:
+            raise ValueError("file_ops.deny_hidden must be boolean")
+
+        def exclusion_list(key: str) -> tuple[str, ...]:
+            values = file_ops_block.get(key, [])
+            if not isinstance(values, list) or any(
+                not isinstance(v, str) or not v.strip() or "\x00" in v
+                for v in values
+            ):
+                raise ValueError(f"file_ops.{key} must be a list of nonempty strings")
+            return tuple(values)
+
+        denied_paths = exclusion_list("denied_paths")
+        if any(not Path(v).is_absolute() for v in denied_paths):
+            raise ValueError("file_ops.denied_paths requires absolute paths")
+        denied_patterns = exclusion_list("denied_patterns")
+        if any("/" in v or "\\" in v for v in denied_patterns):
+            raise ValueError("file_ops.denied_patterns matches individual path components")
 
         services: dict[str, ServiceSpec] = {}
         for name, meta in (data.get("services") or {}).items():
@@ -917,6 +949,9 @@ class Policy:
                 security_block.get("file_url_timeout_seconds", 15)
             ),
             file_ops_paths=tuple(file_ops_paths_list),
+            file_ops_deny_hidden=deny_hidden,
+            file_ops_denied_paths=denied_paths,
+            file_ops_denied_patterns=denied_patterns,
             file_ops_max_read_bytes=int(
                 file_ops_block.get("max_read_bytes", 65536)
             ),
@@ -1033,6 +1068,35 @@ class Policy:
         except (OSError, RuntimeError):
             # OSError for paths with NUL chars / nonexistent parts on
             # some platforms; RuntimeError for circular symlinks.
+            return None
+
+        # Check both the requested spelling and the canonical destination.
+        # A denial always overrides every matching allow entry.
+        try:
+            requested = Path(path).absolute()
+            for item in (requested, candidate):
+                components = item.parts[1:]
+                if self.file_ops_deny_hidden and any(
+                    part.startswith(".") and part not in (".", "..")
+                    for part in components
+                ):
+                    return None
+                if any(
+                    fnmatchcase(part, pattern)
+                    for part in components
+                    for pattern in self.file_ops_denied_patterns
+                ):
+                    return None
+            for raw in self.file_ops_denied_paths:
+                denied = Path(raw).resolve(strict=False)
+                lexical = Path(raw)
+                if any(
+                    item == prefix or item.is_relative_to(prefix)
+                    for item in (requested, candidate)
+                    for prefix in (denied, lexical)
+                ):
+                    return None
+        except (OSError, RuntimeError, ValueError):
             return None
 
         for entry in self.file_ops_paths:
