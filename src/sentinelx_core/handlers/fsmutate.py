@@ -146,6 +146,33 @@ def _resolve_rw(policy: Policy, path: str, *, label: str = "path") -> Path:
     return resolved
 
 
+def _authorize_tree(policy: Policy, root: Path, destination: Path | None = None) -> None:
+    """Preflight every existing node and projected destination before mutation.
+
+    With exclusions enabled, nested symlinks are refused for bulk mutation:
+    copying and moving them have different dereference semantics. Direct
+    symlink arguments continue to use the central canonical path policy.
+    This preflight is not a race-resistant filesystem transaction.
+    """
+    if not (policy.file_ops_deny_hidden or policy.file_ops_denied_paths
+            or policy.file_ops_denied_patterns):
+        return
+    pending = [root]
+    try:
+        while pending:
+            node = pending.pop()
+            _resolve_rw(policy, str(node))
+            if destination is not None:
+                projected = destination / node.relative_to(root)
+                _resolve_rw(policy, str(projected))
+            if node.is_symlink():
+                raise HandlerError("path_not_allowed", "nested symbolic link in bulk mutation")
+            if node.is_dir():
+                pending.extend(node.iterdir())
+    except OSError as exc:
+        raise HandlerError("path_not_allowed", "cannot verify entire mutation tree") from exc
+
+
 def _audit(op: str, detail: dict[str, Any]) -> None:
     """Append one JSON line to the mutation log. Best-effort: never
     raises. An audit-log failure must not fail the operation."""
@@ -354,6 +381,10 @@ def make_move_handler(policy: Policy):
                 "to replace it)",
             )
 
+        _authorize_tree(policy, src, dst)
+        if _exists(dst):
+            _authorize_tree(policy, dst)
+
         try:
             _move_failure_atomic(src, dst, replace=overwrite)
         except PermissionError as exc:
@@ -417,6 +448,10 @@ def make_copy_handler(policy: Policy):
                 f"dst already exists: {dst_str!r} (pass overwrite=true "
                 "to replace it)",
             )
+
+        _authorize_tree(policy, src, dst)
+        if _exists(dst):
+            _authorize_tree(policy, dst)
 
         try:
             kind = _copy_failure_atomic(src, dst, replace=overwrite)
@@ -500,6 +535,7 @@ def make_delete_handler(policy: Policy):
         # in a feature request -- 5.2 GB of stranded .bak files). For a backup
         # artifact we skip the copy and delete it directly. Everything else keeps
         # the mandatory-backup guarantee unchanged.
+        _authorize_tree(policy, target)
         own_backup = _is_own_backup(target)
         backup = None
         if not own_backup:
