@@ -620,6 +620,8 @@ class Policy:
         exec_block = data.get("exec", {}) or {}
         security_block = data.get("security", {}) or {}
         file_ops_block = data.get("file_ops", {})
+        if file_ops_block is None:
+            file_ops_block = {}
         if not isinstance(file_ops_block, dict):
             raise ValueError("file_ops must be a mapping")
         known_file_ops = {
@@ -643,8 +645,8 @@ class Policy:
             return tuple(values)
 
         denied_paths = exclusion_list("denied_paths")
-        if any(not Path(v).is_absolute() for v in denied_paths):
-            raise ValueError("file_ops.denied_paths requires absolute paths")
+        if any(not Path(v).is_absolute() or ".." in Path(v).parts for v in denied_paths):
+            raise ValueError("file_ops.denied_paths requires absolute paths without parent traversal")
         denied_patterns = exclusion_list("denied_patterns")
         if any("/" in v or "\\" in v for v in denied_patterns):
             raise ValueError("file_ops.denied_patterns matches individual path components")
@@ -1065,7 +1067,7 @@ class Policy:
 
         try:
             candidate = Path(path).resolve(strict=False)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             # OSError for paths with NUL chars / nonexistent parts on
             # some platforms; RuntimeError for circular symlinks.
             return None
@@ -1074,6 +1076,8 @@ class Policy:
         # A denial always overrides every matching allow entry.
         try:
             requested = Path(path).absolute()
+            if (self.file_ops_deny_hidden or self.file_ops_denied_paths or self.file_ops_denied_patterns) and ".." in requested.parts:
+                return None
             for item in (requested, candidate):
                 components = item.parts[1:]
                 if self.file_ops_deny_hidden and any(
