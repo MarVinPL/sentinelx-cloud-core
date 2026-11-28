@@ -11,6 +11,7 @@ import logging
 from fnmatch import fnmatchcase
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1070,6 +1071,26 @@ class Policy:
         except (OSError, RuntimeError, ValueError):
             # OSError for paths with NUL chars / nonexistent parts on
             # some platforms; RuntimeError for circular symlinks.
+            return None
+
+        # On Python 3.13+ non-strict resolve can leave a symlink loop
+        # unresolved. Reject unresolved symlinks in the canonical path,
+        # including ancestors of a not-yet-created destination.
+        # lstat distinguishes missing components from other filesystem errors.
+        try:
+            for component in (candidate, *candidate.parents):
+                try:
+                    if stat.S_ISLNK(component.lstat().st_mode):
+                        return None
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # Preserve legacy permission diagnostics when exclusions
+                    # are not enabled; otherwise reject uncertain resolution.
+                    if (self.file_ops_deny_hidden or self.file_ops_denied_paths
+                            or self.file_ops_denied_patterns):
+                        return None
+        except (OSError, RuntimeError, ValueError):
             return None
 
         # Check both the requested spelling and the canonical destination.
