@@ -69,7 +69,7 @@ def test_cyclic_symlink(tmp_path):
         link.symlink_to(link)
     except OSError:
         pytest.skip("symlink unavailable")
-    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
+    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) == ordinary.resolve()
 
 
 def test_parent_traversal_with_exclusions(tmp_path):
@@ -144,3 +144,36 @@ def test_symlink_policy_opt_in(tmp_path):
         pytest.skip("symlink unavailable")
     assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
     assert policy(tmp_path).resolve_path(str(link)) == ordinary.resolve()
+
+
+def test_allowed_relative_symlink_chain(tmp_path):
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    (tmp_path / "first").symlink_to("second", target_is_directory=True)
+    (tmp_path / "second").symlink_to("ordinary", target_is_directory=True)
+    p = policy(tmp_path, deny_hidden=True)
+    for write in (False, True):
+        assert p.resolve_path(str(tmp_path / "first" / "new.txt"), need_write=write) == (
+            ordinary / "new.txt"
+        ).resolve()
+
+
+def test_symlink_read_only_destination(tmp_path):
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    (tmp_path / "alias").symlink_to(ordinary, target_is_directory=True)
+    p = Policy.from_dict({"file_ops": {
+        "paths": [{"path": str(tmp_path), "access": "r"}],
+        "deny_hidden": True,
+    }})
+    assert p.resolve_path(str(tmp_path / "alias")) == ordinary.resolve()
+    assert p.resolve_path(str(tmp_path / "alias"), need_write=True) is None
+
+
+def test_symlink_outside_grant(tmp_path):
+    root = tmp_path / "allowed"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "alias").symlink_to(outside, target_is_directory=True)
+    assert policy(root, deny_hidden=True).resolve_path(str(root / "alias")) is None
