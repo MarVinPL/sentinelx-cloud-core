@@ -69,7 +69,7 @@ def test_cyclic_symlink(tmp_path):
         link.symlink_to(link)
     except OSError:
         pytest.skip("symlink unavailable")
-    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) == ordinary.resolve()
+    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
 
 
 def test_parent_traversal_with_exclusions(tmp_path):
