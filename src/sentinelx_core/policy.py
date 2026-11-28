@@ -1093,12 +1093,23 @@ class Policy:
         except (OSError, RuntimeError, ValueError):
             return None
 
-        # Check both the requested spelling and the canonical destination.
-        # A denial always overrides every matching allow entry.
+        # With exclusions enabled, inspect each component before following
+        # any symlink. Conservatively reject symlinks entirely in this mode:
+        # checking only the final target loses intermediate protected names.
+        # Legacy configurations retain the existing symlink behaviour.
         try:
             requested = Path(path).absolute()
-            if (self.file_ops_deny_hidden or self.file_ops_denied_paths or self.file_ops_denied_patterns) and ".." in requested.parts:
+            exclusions = (self.file_ops_deny_hidden or self.file_ops_denied_paths
+                          or self.file_ops_denied_patterns)
+            if exclusions and ".." in requested.parts:
                 return None
+            if exclusions:
+                for component in (*reversed(requested.parents), requested):
+                    try:
+                        if stat.S_ISLNK(component.lstat().st_mode):
+                            return None
+                    except FileNotFoundError:
+                        continue
             for item in (requested, candidate):
                 components = item.parts[1:]
                 if self.file_ops_deny_hidden and any(
