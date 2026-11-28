@@ -56,3 +56,43 @@ def test_legacy_default(tmp_path):
     p = policy(tmp_path)
     assert p.resolve_path(str(tmp_path / ".gitignore"), need_write=True) is not None
     assert p.resolve_path(str(tmp_path.parent / "outside")) is None
+
+
+def test_invalid_path(tmp_path):
+    p = policy(tmp_path, deny_hidden=True)
+    assert p.resolve_path(str(tmp_path / "bad") + "\x00") is None
+
+
+def test_cyclic_symlink(tmp_path):
+    link = tmp_path / "loop"
+    try:
+        link.symlink_to(link)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
+
+
+def test_parent_traversal_with_exclusions(tmp_path):
+    p = policy(tmp_path, deny_hidden=True)
+    assert p.resolve_path(str(tmp_path / "ordinary" / ".." / "file")) is None
+
+
+def test_invalid_denied_prefix(tmp_path):
+    with pytest.raises(ValueError):
+        policy(tmp_path, denied_paths=[str(tmp_path / ".." / "protected")])
+
+
+def test_null_legacy_block():
+    assert Policy.from_dict({"file_ops": None}).file_ops_paths == ()
+
+
+def test_nested_rw_cannot_override_deny(tmp_path):
+    protected = tmp_path / "protected"
+    p = Policy.from_dict({"file_ops": {
+        "paths": [
+            {"path": str(tmp_path), "access": "r"},
+            {"path": str(protected), "access": "rw"},
+        ],
+        "denied_paths": [str(protected)],
+    }})
+    assert p.resolve_path(str(protected / "file"), need_write=True) is None
