@@ -96,3 +96,20 @@ def test_nested_rw_cannot_override_deny(tmp_path):
         "denied_paths": [str(protected)],
     }})
     assert p.resolve_path(str(protected / "file"), need_write=True) is None
+
+
+def test_cyclic_symlink_ancestor(tmp_path):
+    link = tmp_path / "loop"
+    try:
+        link.symlink_to(link, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    p = policy(tmp_path, deny_hidden=True)
+    assert p.resolve_path(str(link / "new.txt"), need_write=True) is None
+
+
+def test_new_destination_allowed(tmp_path):
+    p = policy(tmp_path, deny_hidden=True)
+    assert p.resolve_path(str(tmp_path / "new" / "file.txt"), need_write=True) == (
+        tmp_path / "new" / "file.txt"
+    ).resolve()
