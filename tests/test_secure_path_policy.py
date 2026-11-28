@@ -113,3 +113,34 @@ def test_new_destination_allowed(tmp_path):
     assert p.resolve_path(str(tmp_path / "new" / "file.txt"), need_write=True) == (
         tmp_path / "new" / "file.txt"
     ).resolve()
+
+
+def test_intermediate_symlink_denied(tmp_path):
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    protected = tmp_path / ".protected"
+    protected.mkdir()
+    try:
+        (protected / "next").symlink_to(ordinary, target_is_directory=True)
+        (tmp_path / "alias").symlink_to(
+            protected / "next", target_is_directory=True
+        )
+    except OSError:
+        pytest.skip("symlink unavailable")
+    p = policy(tmp_path, deny_hidden=True)
+    for write in (False, True):
+        assert p.resolve_path(
+            str(tmp_path / "alias" / "file.txt"), need_write=write
+        ) is None
+
+
+def test_symlink_policy_opt_in(tmp_path):
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    link = tmp_path / "alias"
+    try:
+        link.symlink_to(ordinary, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    assert policy(tmp_path, deny_hidden=True).resolve_path(str(link)) is None
+    assert policy(tmp_path).resolve_path(str(link)) == ordinary.resolve()
