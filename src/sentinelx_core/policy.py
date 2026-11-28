@@ -1093,44 +1093,66 @@ class Policy:
         except (OSError, RuntimeError, ValueError):
             return None
 
-        # With exclusions enabled, inspect each component before following
-        # any symlink. Conservatively reject symlinks entirely in this mode:
-        # checking only the final target loses intermediate protected names.
-        # Legacy configurations retain the existing symlink behaviour.
+        # Inspect intermediate link targets as well as the final destination.
         try:
             requested = Path(path).absolute()
             exclusions = (self.file_ops_deny_hidden or self.file_ops_denied_paths
                           or self.file_ops_denied_patterns)
-            if exclusions and ".." in requested.parts:
+            prefixes = tuple(
+                prefix
+                for raw in self.file_ops_denied_paths
+                for prefix in (Path(raw), Path(raw).resolve(strict=False))
+            )
+
+            def denied(item: Path) -> bool:
+                components = item.parts[1:]
+                return (
+                    (self.file_ops_deny_hidden and any(
+                        part.startswith(".") and part not in (".", "..")
+                        for part in components
+                    ))
+                    or any(fnmatchcase(part, pattern)
+                           for part in components
+                           for pattern in self.file_ops_denied_patterns)
+                    or any(item.is_relative_to(prefix) for prefix in prefixes)
+                )
+
+            if denied(requested) or denied(candidate):
                 return None
             if exclusions:
-                for component in (*reversed(requested.parents), requested):
+                pending = list(requested.parts[1:])
+                current = Path(requested.anchor)
+                links = 0
+                while pending:
+                    part = pending.pop(0)
+                    if part == "..":
+                        return None
+                    current = current / part
+                    if denied(current):
+                        return None
                     try:
-                        if stat.S_ISLNK(component.lstat().st_mode):
-                            return None
+                        mode = current.lstat().st_mode
                     except FileNotFoundError:
                         continue
-            for item in (requested, candidate):
-                components = item.parts[1:]
-                if self.file_ops_deny_hidden and any(
-                    part.startswith(".") and part not in (".", "..")
-                    for part in components
-                ):
-                    return None
-                if any(
-                    fnmatchcase(part, pattern)
-                    for part in components
-                    for pattern in self.file_ops_denied_patterns
-                ):
-                    return None
-            for raw in self.file_ops_denied_paths:
-                denied = Path(raw).resolve(strict=False)
-                lexical = Path(raw)
-                if any(
-                    item == prefix or item.is_relative_to(prefix)
-                    for item in (requested, candidate)
-                    for prefix in (denied, lexical)
-                ):
+                    if not stat.S_ISLNK(mode):
+                        continue
+                    links += 1
+                    if links > 40:
+                        return None
+                    target = current.readlink()
+                    target = target if target.is_absolute() else current.parent / target
+                    if denied(target) or ".." in target.parts:
+                        return None
+                    # Every link target must be within a configured grant,
+                    # or be an ancestor of one (e.g. platform directory aliases).
+                    grants = tuple(Path(entry.path) for entry in self.file_ops_paths)
+                    resolved_grants = tuple(p.resolve(strict=False) for p in grants)
+                    if not any(target.is_relative_to(p) or p.is_relative_to(target)
+                               for p in (*grants, *resolved_grants)):
+                        return None
+                    pending = list(target.parts[1:]) + pending
+                    current = Path(target.anchor)
+                if current != candidate:
                     return None
         except (OSError, RuntimeError, ValueError):
             return None
