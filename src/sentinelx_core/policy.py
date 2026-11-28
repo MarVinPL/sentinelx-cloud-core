@@ -8,8 +8,10 @@ anything site-specific.
 from __future__ import annotations
 
 import logging
+from fnmatch import fnmatchcase
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -499,6 +501,9 @@ class Policy:
     # is mapped automatically to read-only entries (access: r). Existing
     # agents keep working with zero changes and zero new permissions.
     file_ops_paths: tuple[FileOpsPath, ...] = ()
+    file_ops_deny_hidden: bool = False
+    file_ops_denied_paths: tuple[str, ...] = ()
+    file_ops_denied_patterns: tuple[str, ...] = ()
 
     # Maximum number of bytes to read per `read` op. Files larger than
     # this are returned truncated with truncated=True so the caller knows
@@ -615,7 +620,37 @@ class Policy:
         agent_block = data.get("agent", {}) or {}
         exec_block = data.get("exec", {}) or {}
         security_block = data.get("security", {}) or {}
-        file_ops_block = data.get("file_ops", {}) or {}
+        file_ops_block = data.get("file_ops", {})
+        if file_ops_block is None:
+            file_ops_block = {}
+        if not isinstance(file_ops_block, dict):
+            raise ValueError("file_ops must be a mapping")
+        known_file_ops = {
+            "paths", "allowed_read_paths", "max_read_bytes",
+            "max_list_entries", "max_search_results", "deny_hidden",
+            "denied_paths", "denied_patterns",
+        }
+        if set(file_ops_block) - known_file_ops:
+            raise ValueError("unknown file_ops configuration key")
+        deny_hidden = file_ops_block.get("deny_hidden", False)
+        if type(deny_hidden) is not bool:
+            raise ValueError("file_ops.deny_hidden must be boolean")
+
+        def exclusion_list(key: str) -> tuple[str, ...]:
+            values = file_ops_block.get(key, [])
+            if not isinstance(values, list) or any(
+                not isinstance(v, str) or not v.strip() or "\x00" in v
+                for v in values
+            ):
+                raise ValueError(f"file_ops.{key} must be a list of nonempty strings")
+            return tuple(values)
+
+        denied_paths = exclusion_list("denied_paths")
+        if any(not Path(v).is_absolute() or ".." in Path(v).parts for v in denied_paths):
+            raise ValueError("file_ops.denied_paths requires absolute paths without parent traversal")
+        denied_patterns = exclusion_list("denied_patterns")
+        if any("/" in v or "\\" in v for v in denied_patterns):
+            raise ValueError("file_ops.denied_patterns matches individual path components")
 
         services: dict[str, ServiceSpec] = {}
         for name, meta in (data.get("services") or {}).items():
@@ -917,6 +952,9 @@ class Policy:
                 security_block.get("file_url_timeout_seconds", 15)
             ),
             file_ops_paths=tuple(file_ops_paths_list),
+            file_ops_deny_hidden=deny_hidden,
+            file_ops_denied_paths=denied_paths,
+            file_ops_denied_patterns=denied_patterns,
             file_ops_max_read_bytes=int(
                 file_ops_block.get("max_read_bytes", 65536)
             ),
@@ -1030,9 +1068,93 @@ class Policy:
 
         try:
             candidate = Path(path).resolve(strict=False)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             # OSError for paths with NUL chars / nonexistent parts on
             # some platforms; RuntimeError for circular symlinks.
+            return None
+
+        # On Python 3.13+ non-strict resolve can leave a symlink loop
+        # unresolved. Reject unresolved symlinks in the canonical path,
+        # including ancestors of a not-yet-created destination.
+        # lstat distinguishes missing components from other filesystem errors.
+        try:
+            for component in (candidate, *candidate.parents):
+                try:
+                    if stat.S_ISLNK(component.lstat().st_mode):
+                        return None
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # Preserve legacy permission diagnostics when exclusions
+                    # are not enabled; otherwise reject uncertain resolution.
+                    if (self.file_ops_deny_hidden or self.file_ops_denied_paths
+                            or self.file_ops_denied_patterns):
+                        return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+        # Inspect intermediate link targets as well as the final destination.
+        try:
+            requested = Path(path).absolute()
+            exclusions = (self.file_ops_deny_hidden or self.file_ops_denied_paths
+                          or self.file_ops_denied_patterns)
+            prefixes = tuple(
+                prefix
+                for raw in self.file_ops_denied_paths
+                for prefix in (Path(raw), Path(raw).resolve(strict=False))
+            )
+
+            def denied(item: Path) -> bool:
+                components = item.parts[1:]
+                return (
+                    (self.file_ops_deny_hidden and any(
+                        part.startswith(".") and part not in (".", "..")
+                        for part in components
+                    ))
+                    or any(fnmatchcase(part, pattern)
+                           for part in components
+                           for pattern in self.file_ops_denied_patterns)
+                    or any(item.is_relative_to(prefix) for prefix in prefixes)
+                )
+
+            if denied(requested) or denied(candidate):
+                return None
+            if exclusions:
+                pending = list(requested.parts[1:])
+                current = Path(requested.anchor)
+                links = 0
+                while pending:
+                    part = pending.pop(0)
+                    if part == "..":
+                        return None
+                    current = current / part
+                    if denied(current):
+                        return None
+                    try:
+                        mode = current.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISLNK(mode):
+                        continue
+                    links += 1
+                    if links > 40:
+                        return None
+                    target = current.readlink()
+                    target = target if target.is_absolute() else current.parent / target
+                    if denied(target) or ".." in target.parts:
+                        return None
+                    # Every link target must be within a configured grant,
+                    # or be an ancestor of one (e.g. platform directory aliases).
+                    grants = tuple(Path(entry.path) for entry in self.file_ops_paths)
+                    resolved_grants = tuple(p.resolve(strict=False) for p in grants)
+                    if not any(target.is_relative_to(p) or p.is_relative_to(target)
+                               for p in (*grants, *resolved_grants)):
+                        return None
+                    pending = list(target.parts[1:]) + pending
+                    current = Path(target.anchor)
+                if current != candidate:
+                    return None
+        except (OSError, RuntimeError, ValueError):
             return None
 
         for entry in self.file_ops_paths:
