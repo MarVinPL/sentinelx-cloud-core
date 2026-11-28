@@ -829,6 +829,8 @@ def make_list_handler(policy: Policy):
                     timed_out = True
                     return True
                 name = child.name
+                if policy.resolve_path(str(child), need_write=False) is None:
+                    continue
                 if not show_hidden and name.startswith("."):
                     continue
                 if name in _ALWAYS_SKIP_DIRS and _is_dir_safe(child):
@@ -1025,6 +1027,8 @@ def make_search_handler(policy: Policy):
             if time.monotonic() > deadline:
                 timed_out = True
                 return True
+            if policy.resolve_path(str(p), need_write=False) is None:
+                return False
             try:
                 p_st, err = _lstat_or_err(p)
                 if p_st is None:
